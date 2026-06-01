@@ -97,50 +97,97 @@ def apply_scanlines(
 
 @dataclass(frozen=True)
 class MatrixMaskProfile:
+    segment_width: int
     segment_every: int
     mask_threshold: float
     hysteresis: float
     edge_feather: float
     temporal_smoothing: float
+    alpha_temporal_smoothing: float
+    alpha_motion_threshold: float
+    alpha_core_threshold: float
+    alpha_foreground_floor: float
+    alpha_gamma: float
     morphology_kernel: int
     open_iterations: int
     close_iterations: int
     alpha_blur_kernel: int
+    grabcut_iterations: int = 0
+    grabcut_bg_threshold: float = 0.20
+    grabcut_fg_threshold: float = 0.72
 
 
 MATRIX_MASK_PROFILES = {
     "fast": MatrixMaskProfile(
-        segment_every=1,
-        mask_threshold=0.52,
-        hysteresis=0.0,
+        segment_width=288,
+        segment_every=3,
+        mask_threshold=0.54,
+        hysteresis=0.015,
         edge_feather=0.08,
-        temporal_smoothing=0.0,
+        temporal_smoothing=0.12,
+        alpha_temporal_smoothing=0.22,
+        alpha_motion_threshold=0.28,
+        alpha_core_threshold=0.68,
+        alpha_foreground_floor=0.68,
+        alpha_gamma=1.60,
         morphology_kernel=3,
         open_iterations=0,
         close_iterations=0,
         alpha_blur_kernel=1,
     ),
     "balanced": MatrixMaskProfile(
-        segment_every=1,
-        mask_threshold=0.52,
-        hysteresis=0.0,
-        edge_feather=0.08,
-        temporal_smoothing=0.0,
+        segment_width=384,
+        segment_every=2,
+        mask_threshold=0.56,
+        hysteresis=0.015,
+        edge_feather=0.10,
+        temporal_smoothing=0.16,
+        alpha_temporal_smoothing=0.26,
+        alpha_motion_threshold=0.18,
+        alpha_core_threshold=0.68,
+        alpha_foreground_floor=0.76,
+        alpha_gamma=2.00,
         morphology_kernel=3,
         open_iterations=0,
         close_iterations=0,
         alpha_blur_kernel=1,
     ),
     "quality": MatrixMaskProfile(
+        segment_width=512,
         segment_every=1,
-        mask_threshold=0.51,
-        hysteresis=0.02,
-        edge_feather=0.08,
-        temporal_smoothing=0.10,
+        mask_threshold=0.55,
+        hysteresis=0.012,
+        edge_feather=0.12,
+        temporal_smoothing=0.20,
+        alpha_temporal_smoothing=0.30,
+        alpha_motion_threshold=0.14,
+        alpha_core_threshold=0.66,
+        alpha_foreground_floor=0.82,
+        alpha_gamma=2.00,
         morphology_kernel=3,
         open_iterations=0,
-        close_iterations=1,
-        alpha_blur_kernel=5,
+        close_iterations=0,
+        alpha_blur_kernel=1,
+    ),
+    "ultra": MatrixMaskProfile(
+        segment_width=0,
+        segment_every=1,
+        mask_threshold=0.58,
+        hysteresis=0.008,
+        edge_feather=0.09,
+        temporal_smoothing=0.24,
+        alpha_temporal_smoothing=0.34,
+        alpha_motion_threshold=0.10,
+        alpha_core_threshold=0.64,
+        alpha_foreground_floor=0.88,
+        alpha_gamma=2.35,
+        morphology_kernel=3,
+        open_iterations=0,
+        close_iterations=0,
+        alpha_blur_kernel=1,
+        grabcut_iterations=1,
+        grabcut_bg_threshold=0.18,
+        grabcut_fg_threshold=0.74,
     ),
 }
 
@@ -159,7 +206,7 @@ class MatrixBgEffect:
         rows: int,
         quality: str = "balanced",
         segment_mode: str = "live",
-        segment_width: int = 320,
+        segment_width: int = -1,
     ):
         import mediapipe as mp
         from mediapipe.tasks.python.vision import ImageSegmenter, ImageSegmenterOptions, RunningMode
@@ -170,15 +217,21 @@ class MatrixBgEffect:
         self.quality = quality if quality in MATRIX_MASK_PROFILES else "balanced"
         self.profile = MATRIX_MASK_PROFILES[self.quality]
         self.segment_mode = segment_mode if segment_mode in ("image", "video", "live") else "video"
-        self.segment_width = max(0, segment_width)
+        self.segment_width = self.profile.segment_width if segment_width < 0 else max(0, segment_width)
         self._mp = mp
         self._result_lock = threading.Lock()
         self._pending_confidence: np.ndarray | None = None
+        self._pending_frame_rgb: np.ndarray | None = None
         self._smoothed_confidence: np.ndarray | None = None
+        self._previous_alpha: np.ndarray | None = None
         self._last_timestamp_ms = 0
         self.segment_requests = 0
         self.segment_results = 0
         self.last_segment_ms = 0.0
+        self._live_request_pending = False
+        self._live_started_at = 0.0
+        self._live_pending_timestamp_ms = 0
+        self._live_pending_frame_rgb: np.ndarray | None = None
 
         model_path = str(Path(__file__).parent / self.MODEL_PATH)
         running_modes = {
@@ -223,14 +276,27 @@ class MatrixBgEffect:
             self.__init__(cols, rows, self.quality, self.segment_mode, self.segment_width)
 
     def close(self):
-        self.segmenter.close()
+        segmenter = getattr(self, "segmenter", None)
+        with self._result_lock:
+            self._live_request_pending = False
+            self._live_started_at = 0.0
+            self._live_pending_timestamp_ms = 0
+            self._live_pending_frame_rgb = None
+        if segmenter is not None:
+            segmenter.close()
+            self.segmenter = None
 
     def reset_mask(self):
         self.person_mask = np.zeros((self.rows, self.cols), dtype=bool)
         self.person_alpha = None
         self._smoothed_confidence = None
+        self._previous_alpha = None
         with self._result_lock:
             self._pending_confidence = None
+            self._pending_frame_rgb = None
+            self._live_request_pending = False
+            self._live_pending_timestamp_ms = 0
+            self._live_pending_frame_rgb = None
 
     def _next_timestamp_ms(self) -> int:
         timestamp_ms = time.perf_counter_ns() // 1_000_000
@@ -240,11 +306,28 @@ class MatrixBgEffect:
         return timestamp_ms
 
     @staticmethod
+    def _as_2d_confidence(confidence: np.ndarray) -> np.ndarray:
+        confidence = np.asarray(confidence, dtype=np.float32)
+        if confidence.ndim == 3 and confidence.shape[-1] == 1:
+            confidence = confidence[:, :, 0]
+        elif confidence.ndim > 2:
+            confidence = np.squeeze(confidence)
+            if confidence.ndim > 2:
+                confidence = confidence[..., 0]
+        return np.ascontiguousarray(confidence, dtype=np.float32)
+
+    @staticmethod
     def _extract_confidence(result) -> np.ndarray | None:
         if result.confidence_masks:
             masks = result.confidence_masks
-            mask = masks[0] if len(masks) == 1 else masks[-1]
-            confidence = mask.numpy_view().copy().astype(np.float32, copy=False)
+            confidences = [
+                MatrixBgEffect._as_2d_confidence(mask.numpy_view().copy())
+                for mask in masks
+            ]
+            if len(confidences) == 1:
+                confidence = confidences[0]
+            else:
+                confidence = MatrixBgEffect._select_person_confidence(confidences)
             if confidence.size and confidence.max() > 1.0:
                 confidence /= 255.0
             return confidence
@@ -253,38 +336,95 @@ class MatrixBgEffect:
             category_mask = result.category_mask.numpy_view().copy()
             labels = np.unique(category_mask)
             if len(labels) > 1:
-                return (category_mask == labels[-1]).astype(np.float32)
-            return category_mask.astype(np.float32)
+                return MatrixBgEffect._as_2d_confidence(category_mask == labels[-1])
+            return MatrixBgEffect._as_2d_confidence(category_mask)
 
         return None
 
+    @staticmethod
+    def _select_person_confidence(confidences: list[np.ndarray]) -> np.ndarray:
+        scores = []
+        for confidence in confidences:
+            h, w = confidence.shape[:2]
+            band = max(1, min(h, w) // 12)
+            border = np.concatenate(
+                (
+                    confidence[:band, :].ravel(),
+                    confidence[-band:, :].ravel(),
+                    confidence[:, :band].ravel(),
+                    confidence[:, -band:].ravel(),
+                )
+            )
+            y0, y1 = h // 4, h - h // 4
+            x0, x1 = w // 4, w - w // 4
+            center_mean = float(confidence[y0:y1, x0:x1].mean()) if y1 > y0 and x1 > x0 else 0.0
+            border_mean = float(border.mean()) if border.size else 0.0
+            scores.append(center_mean - border_mean)
+
+        return confidences[int(np.argmax(scores))]
+
     def _on_segment_result(self, result, _output_image, _timestamp_ms: int):
+        elapsed_ms = 0.0
+        with self._result_lock:
+            if _timestamp_ms != self._live_pending_timestamp_ms:
+                return
+            frame_rgb = self._live_pending_frame_rgb
+            if self._live_started_at:
+                elapsed_ms = (time.perf_counter() - self._live_started_at) * 1000.0
+            self._live_started_at = 0.0
+            self._live_request_pending = False
+            self._live_pending_timestamp_ms = 0
+            self._live_pending_frame_rgb = None
+
         confidence = self._extract_confidence(result)
         if confidence is None:
+            if elapsed_ms:
+                self.last_segment_ms = elapsed_ms
             return
 
         with self._result_lock:
             self._pending_confidence = confidence
+            self._pending_frame_rgb = frame_rgb
+            if elapsed_ms:
+                self.last_segment_ms = elapsed_ms
         self.segment_results += 1
 
     def update_mask(self, frame_rgb: np.ndarray, pixel_size: tuple[int, int] | None = None) -> bool:
-        """Submits or runs segmentation for a frame and updates the latest mask."""
-        if self.segment_width and frame_rgb.shape[1] > self.segment_width:
-            segment_height = max(1, round(frame_rgb.shape[0] * self.segment_width / frame_rgb.shape[1]))
-            frame_rgb = cv2.resize(
-                frame_rgb,
+        """Submete ou executa a segmentação e atualiza a máscara mais recente."""
+        source_frame_rgb = frame_rgb
+        segment_frame_rgb = frame_rgb
+        if self.segment_width and segment_frame_rgb.shape[1] > self.segment_width:
+            segment_height = max(1, round(segment_frame_rgb.shape[0] * self.segment_width / segment_frame_rgb.shape[1]))
+            segment_frame_rgb = cv2.resize(
+                segment_frame_rgb,
                 (self.segment_width, segment_height),
                 interpolation=cv2.INTER_AREA,
             )
-        mp_image = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=frame_rgb)
+        mp_image = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=segment_frame_rgb)
         timestamp_ms = self._next_timestamp_ms()
-        self.segment_requests += 1
 
         if self.segment_mode == "live":
-            self.segmenter.segment_async(mp_image, timestamp_ms)
+            with self._result_lock:
+                if self._live_request_pending:
+                    return False
+                self._live_request_pending = True
+                self._live_started_at = time.perf_counter()
+                self._live_pending_timestamp_ms = timestamp_ms
+                self._live_pending_frame_rgb = source_frame_rgb
+            try:
+                self.segmenter.segment_async(mp_image, timestamp_ms)
+            except RuntimeError:
+                with self._result_lock:
+                    self._live_request_pending = False
+                    self._live_started_at = 0.0
+                    self._live_pending_timestamp_ms = 0
+                    self._live_pending_frame_rgb = None
+                return False
+            self.segment_requests += 1
             return False
 
         started = time.perf_counter()
+        self.segment_requests += 1
         if self.segment_mode == "video":
             result = self.segmenter.segment_for_video(mp_image, timestamp_ms)
         else:
@@ -297,18 +437,20 @@ class MatrixBgEffect:
             return False
 
         self.segment_results += 1
-        self._apply_confidence(confidence, pixel_size)
+        self._apply_confidence(confidence, pixel_size, source_frame_rgb)
         return True
 
     def poll_latest_mask(self, pixel_size: tuple[int, int] | None = None) -> bool:
         with self._result_lock:
             confidence = self._pending_confidence
+            frame_rgb = self._pending_frame_rgb
             self._pending_confidence = None
+            self._pending_frame_rgb = None
 
         if confidence is None:
             return False
 
-        self._apply_confidence(confidence, pixel_size)
+        self._apply_confidence(confidence, pixel_size, frame_rgb)
         return True
 
     def _smooth_confidence(self, confidence: np.ndarray) -> np.ndarray:
@@ -316,7 +458,15 @@ class MatrixBgEffect:
         previous = self._smoothed_confidence
         previous_weight = self.profile.temporal_smoothing
         if previous is not None and previous.shape == confidence.shape and previous_weight > 0.0:
-            confidence = cv2.addWeighted(confidence, 1.0 - previous_weight, previous, previous_weight, 0.0)
+            delta = cv2.absdiff(confidence, previous)
+            stable_delta = max(0.04, self.profile.hysteresis * 3.0)
+            motion_weight = previous_weight * 0.20
+            weights = np.where(delta <= stable_delta, previous_weight, motion_weight).astype(np.float32, copy=False)
+            falling_to_background = (confidence + self.profile.hysteresis < previous) & (
+                confidence < self.mask_threshold
+            )
+            weights = np.where(falling_to_background, 0.0, weights).astype(np.float32, copy=False)
+            confidence = confidence * (1.0 - weights) + previous * weights
 
         self._smoothed_confidence = confidence
         return confidence
@@ -338,16 +488,95 @@ class MatrixBgEffect:
             )
         return mask_u8
 
-    def _apply_confidence(self, confidence: np.ndarray, pixel_size: tuple[int, int] | None):
-        confidence = self._smooth_confidence(confidence)
+    def _smooth_alpha(self, alpha: np.ndarray) -> np.ndarray:
+        alpha = np.ascontiguousarray(alpha, dtype=np.float32)
+        previous = self._previous_alpha
+        previous_weight = self.profile.alpha_temporal_smoothing
+        if previous is not None and previous.shape == alpha.shape and previous_weight > 0.0:
+            delta = cv2.absdiff(alpha, previous)
+            motion_weight = previous_weight * 0.16
+            weights = np.where(
+                delta <= self.profile.alpha_motion_threshold,
+                previous_weight,
+                motion_weight,
+            ).astype(np.float32, copy=False)
+            falling_to_background = alpha + self.profile.alpha_motion_threshold < previous
+            weights = np.where(falling_to_background, 0.0, weights).astype(np.float32, copy=False)
+            alpha = alpha * (1.0 - weights) + previous * weights
+
+        self._previous_alpha = alpha
+        return alpha
+
+    def _refine_confidence_with_grabcut(
+        self,
+        confidence: np.ndarray,
+        frame_rgb: np.ndarray | None,
+    ) -> np.ndarray | None:
+        if self.profile.grabcut_iterations <= 0 or frame_rgb is None:
+            return None
+
+        height, width = frame_rgb.shape[:2]
+        if height < 2 or width < 2:
+            return None
+
+        confidence_frame = cv2.resize(confidence, (width, height), interpolation=cv2.INTER_LINEAR)
+        mask = np.full((height, width), cv2.GC_PR_BGD, dtype=np.uint8)
+        bg_threshold = self.profile.grabcut_bg_threshold
+        fg_threshold = self.profile.grabcut_fg_threshold
+        probable_fg_threshold = max(bg_threshold, self.mask_threshold - self.edge_feather)
+
+        mask[confidence_frame <= bg_threshold] = cv2.GC_BGD
+        mask[confidence_frame >= probable_fg_threshold] = cv2.GC_PR_FGD
+        mask[confidence_frame >= fg_threshold] = cv2.GC_FGD
+
+        if np.count_nonzero(mask == cv2.GC_FGD) < 64 or np.count_nonzero(mask == cv2.GC_BGD) < 64:
+            return confidence_frame
+
+        bgd_model = np.zeros((1, 65), dtype=np.float64)
+        fgd_model = np.zeros((1, 65), dtype=np.float64)
+        frame_bgr = cv2.cvtColor(np.ascontiguousarray(frame_rgb), cv2.COLOR_RGB2BGR)
+        try:
+            cv2.grabCut(
+                frame_bgr,
+                mask,
+                None,
+                bgd_model,
+                fgd_model,
+                self.profile.grabcut_iterations,
+                cv2.GC_INIT_WITH_MASK,
+            )
+        except cv2.error:
+            return confidence_frame
+
+        foreground = (mask == cv2.GC_FGD) | (mask == cv2.GC_PR_FGD)
+        refined = confidence_frame.copy()
+        background_cap = max(0.0, self.mask_threshold - self.edge_feather)
+        refined[~foreground] = np.minimum(refined[~foreground], background_cap)
+        refined[mask == cv2.GC_FGD] = np.maximum(
+            refined[mask == cv2.GC_FGD],
+            self.profile.alpha_core_threshold,
+        )
+        return refined
+
+    def _apply_confidence(
+        self,
+        confidence: np.ndarray,
+        pixel_size: tuple[int, int] | None,
+        frame_rgb: np.ndarray | None = None,
+    ):
+        raw_confidence = self._as_2d_confidence(confidence)
+        smoothed_confidence = self._smooth_confidence(raw_confidence)
+        confidence = np.minimum(smoothed_confidence, raw_confidence + self.profile.hysteresis)
+        alpha_confidence = self._refine_confidence_with_grabcut(confidence, frame_rgb)
+        mask_confidence = alpha_confidence if alpha_confidence is not None else confidence
         cleaned_mask = self._clean_binary_mask(
-            (confidence >= self.mask_threshold).astype(np.uint8) * 255
+            (mask_confidence >= self.mask_threshold).astype(np.uint8) * 255
         )
         mask_small = cv2.resize(cleaned_mask, (self.cols, self.rows), interpolation=cv2.INTER_AREA)
         person_mask = mask_small >= 128
         if self.person_mask.shape == person_mask.shape and self.profile.hysteresis:
             confidence_small = cv2.resize(
-                confidence,
+                mask_confidence,
                 (self.cols, self.rows),
                 interpolation=cv2.INTER_AREA,
             )
@@ -359,14 +588,23 @@ class MatrixBgEffect:
             self.person_alpha = mask_small
             return
 
-        confidence_pixels = cv2.resize(confidence, pixel_size, interpolation=cv2.INTER_LINEAR)
-        low = self.mask_threshold - self.edge_feather / 2
-        high = self.mask_threshold + self.edge_feather / 2
+        alpha_source = mask_confidence
+        interpolation = cv2.INTER_LANCZOS4 if self.quality == "ultra" else cv2.INTER_LINEAR
+        confidence_pixels = cv2.resize(alpha_source, pixel_size, interpolation=interpolation)
+        core_mask = (alpha_source >= self.profile.alpha_core_threshold).astype(np.uint8) * 255
+        core_pixels = cv2.resize(core_mask, pixel_size, interpolation=cv2.INTER_LINEAR) / 255.0
+        low = max(0.0, self.mask_threshold - self.edge_feather * 0.35)
+        high = min(1.0, self.mask_threshold + self.edge_feather * 0.55)
         alpha = np.clip((confidence_pixels - low) / (high - low), 0.0, 1.0)
+        alpha = alpha * alpha * (3.0 - 2.0 * alpha)
+        if self.profile.alpha_gamma != 1.0:
+            alpha = np.power(alpha, self.profile.alpha_gamma)
+        alpha = np.maximum(alpha, core_pixels * self.profile.alpha_foreground_floor)
         blur_kernel = self.profile.alpha_blur_kernel
         if blur_kernel > 1:
             alpha = cv2.GaussianBlur(alpha, (blur_kernel, blur_kernel), 0)
-        self.person_alpha = (alpha * 255).astype(np.uint8)
+        alpha = self._smooth_alpha(alpha)
+        self.person_alpha = (np.clip(alpha, 0.0, 1.0) * 255).astype(np.uint8)
 
     def apply_bg_rain(self):
         """Avança a chuva Matrix nas células de fundo."""

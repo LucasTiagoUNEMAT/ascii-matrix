@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.venv/
+
+frame_*.png
+frame_*.svg
+rec_*.mp4

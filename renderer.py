@@ -19,6 +19,7 @@ _VIDEO_INPUT_SURFACES: dict[tuple[int, int], pygame.Surface] = {}
 _VIDEO_SURFACES: dict[tuple[int, int], pygame.Surface] = {}
 _MATRIX_OVERLAYS: dict[tuple[int, int], pygame.Surface] = {}
 _MATRIX_TEXT_CACHE: dict[tuple, tuple[int, pygame.Surface]] = {}
+_SCALED_CANVAS_CACHE: dict[tuple[tuple[int, int], tuple[int, int]], pygame.Surface] = {}
 
 
 def canvas_size(cols: int, rows: int) -> tuple[int, int]:
@@ -44,21 +45,41 @@ def resize_display(size: tuple[int, int]) -> pygame.Surface:
 
 def present_canvas(window: pygame.Surface, canvas: pygame.Surface):
     window.fill((0, 0, 0))
-    window.blit(canvas, (0, 0))
+    window_size = window.get_size()
+    canvas_size = canvas.get_size()
+    if window_size == canvas_size:
+        window.blit(canvas, (0, 0))
+        return
+
+    win_w, win_h = window_size
+    canvas_w, canvas_h = canvas_size
+    scale = min(win_w / canvas_w, win_h / canvas_h)
+    target_size = (max(1, int(canvas_w * scale)), max(1, int(canvas_h * scale)))
+    cache_key = (canvas_size, target_size)
+    scaled = _SCALED_CANVAS_CACHE.get(cache_key)
+    if scaled is None:
+        if len(_SCALED_CANVAS_CACHE) > 8:
+            _SCALED_CANVAS_CACHE.clear()
+        scaled = pygame.Surface(target_size).convert()
+        _SCALED_CANVAS_CACHE[cache_key] = scaled
+
+    pygame.transform.scale(canvas, target_size, scaled)
+    window.blit(scaled, ((win_w - target_size[0]) // 2, (win_h - target_size[1]) // 2))
 
 
 def render_frame(
     screen: pygame.Surface,
     font: pygame.font.Font,
     char_grid: np.ndarray,
-    color_grid: np.ndarray,
+    color_grid: np.ndarray | None,
     cols: int,
     rows: int,
     color_mode: str = "dynamic",
+    intensity: np.ndarray | None = None,
 ):
     screen.fill((0, 0, 0), (0, 0, cols * CHAR_W, rows * CHAR_H))
     fixed_color = _char_color(color_mode, None, 0, 0) if get_fixed_color(color_mode) is not None else None
-    if fixed_color is not None:
+    if fixed_color is not None and intensity is None:
         rows_to_blit = []
         for r in range(rows):
             line = "".join(char_grid[r].tolist())
@@ -71,7 +92,8 @@ def render_frame(
     glyph_blits = []
     for r, c in np.argwhere(char_grid != " "):
         ch = char_grid[r, c]
-        color = _char_color(color_mode, color_grid, int(r), int(c))
+        pixel_intensity = 255 if intensity is None else int(intensity[r, c])
+        color = _char_color(color_mode, color_grid, int(r), int(c), pixel_intensity)
         glyph_blits.append((_glyph(font, ch, color), (int(c) * CHAR_W, int(r) * CHAR_H)))
     if glyph_blits:
         screen.blits(glyph_blits, 0)
@@ -170,6 +192,7 @@ def _video_surface(
     frame_rgb: np.ndarray,
     size: tuple[int, int],
     alpha: np.ndarray | None = None,
+    smooth_scale: bool = False,
 ) -> pygame.Surface:
     surface = _VIDEO_SURFACES.get(size)
     if surface is None:
@@ -207,6 +230,8 @@ def _video_surface(
     if frame_size == size:
         surface.fill((0, 0, 0, 0))
         surface.blit(source, (0, 0))
+    elif smooth_scale:
+        pygame.transform.smoothscale(source, size, surface)
     else:
         pygame.transform.scale(source, size, surface)
 
@@ -257,6 +282,18 @@ def _matrix_row_blits(
     return row_blits
 
 
+def _apply_cell_alpha(surface: pygame.Surface, intensity: np.ndarray, size: tuple[int, int]):
+    width, height = size
+    alpha = np.repeat(
+        np.repeat(np.ascontiguousarray(intensity, dtype=np.uint8), CHAR_H, axis=0),
+        CHAR_W,
+        axis=1,
+    )[:height, :width]
+    alpha_view = pygame.surfarray.pixels_alpha(surface)
+    np.minimum(alpha_view, alpha.T, out=alpha_view)
+    del alpha_view
+
+
 def _matrix_text_surface(
     font: pygame.font.Font,
     size: tuple[int, int],
@@ -283,6 +320,8 @@ def _matrix_text_surface(
     row_blits = _matrix_row_blits(font, matrix_chars, matrix_intensity, color_mode, min_intensity)
     if row_blits:
         surface.blits(row_blits, 0)
+    if matrix_intensity is not None:
+        _apply_cell_alpha(surface, matrix_intensity, size)
 
     if revision is not None:
         _MATRIX_TEXT_CACHE[cache_key] = (revision, surface)
@@ -302,6 +341,7 @@ def render_matrix_bg(
     bg_color_grid: np.ndarray | None = None,
     color_mode: str = "dynamic",
     matrix_revision: int | None = None,
+    smooth_video: bool = False,
 ):
     """
     Renderiza efeito Matrix no fundo + vídeo real na área da pessoa.
@@ -326,7 +366,7 @@ def render_matrix_bg(
     if person_alpha is None:
         person_alpha = _expanded_alpha(person_mask, cols, rows)
 
-    screen.blit(_video_surface(frame_rgb, (win_w, win_h), person_alpha), (0, 0))
+    screen.blit(_video_surface(frame_rgb, (win_w, win_h), person_alpha, smooth_video), (0, 0))
 
 
 def render_matrix_person(
@@ -342,13 +382,14 @@ def render_matrix_person(
     matrix_color_grid: np.ndarray | None = None,
     color_mode: str = "dynamic",
     matrix_revision: int | None = None,
+    smooth_video: bool = False,
 ):
     """
     Renderiza webcam normal no fundo + silhueta da pessoa em Matrix.
     """
     win_w = cols * CHAR_W
     win_h = rows * CHAR_H
-    screen.blit(_video_surface(frame_rgb, (win_w, win_h)), (0, 0))
+    screen.blit(_video_surface(frame_rgb, (win_w, win_h), smooth_scale=smooth_video), (0, 0))
 
     if person_alpha is None:
         person_alpha = _expanded_alpha(person_mask, cols, rows)
@@ -383,15 +424,17 @@ def render_hud(
     color_mode: str,
     recording: bool,
     fps: float,
+    matrix_quality: str | None = None,
 ):
     y = rows * CHAR_H
     w = cols * CHAR_W
     pygame.draw.rect(screen, HUD_BG, (0, y, w, HUD_H))
 
     rec_tag = "  [REC]" if recording else ""
+    matrix_tag = f"  [m]perfil:{matrix_quality}" if matrix_quality else ""
     text = (
         f" [p]paleta:{palette}  [e]efeito:{effect}  [c]cor:{color_mode}  "
-        f"[s]PNG  [v]SVG  [r]gravar  [w]câmera  [q]sair"
+        f"[s]PNG  [v]SVG  [r]gravar  [w]câmera{matrix_tag}  [q]sair"
         f"  {fps:.1f}fps{rec_tag}"
     )
     surf = hud_font.render(text, True, HUD_REC if recording else HUD_FG)
