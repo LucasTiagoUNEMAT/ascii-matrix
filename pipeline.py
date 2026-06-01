@@ -16,14 +16,16 @@ def frame_to_ascii(
     palette: str,
     density: float = 1.0,
     flip: bool = True,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    include_color_grid: bool = True,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
     """
     Converte um frame BGR em grade ASCII, mapa de intensidade e grade de cores RGB.
 
     Retorna:
         char_grid  — array 2D de strings (shape: rows x cols)
         intensity  — array 2D uint8 com intensidade normalizada (0-255)
-        color_grid — array 3D uint8 (rows x cols x 3) com cores RGB por célula
+        color_grid — array 3D uint8 (rows x cols x 3) com cores RGB por célula,
+                     ou None quando include_color_grid=False
     """
     # Espelha horizontalmente para efeito de espelho (webcam)
     if flip:
@@ -50,8 +52,10 @@ def frame_to_ascii(
     palette_arr = _palette_array(palette)
     char_grid = palette_arr[indices]
 
-    # PDI 4: Grade de cores RGB — redimensiona frame colorido para cols x rows
-    frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    color_grid = cv2.resize(frame_rgb, (cols, rows), interpolation=cv2.INTER_AREA)
+    # PDI 4: Grade de cores RGB — só é necessária no modo de cor dinâmica.
+    color_grid = None
+    if include_color_grid:
+        frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        color_grid = cv2.resize(frame_rgb, (cols, rows), interpolation=cv2.INTER_AREA)
 
     return char_grid, resized, color_grid
